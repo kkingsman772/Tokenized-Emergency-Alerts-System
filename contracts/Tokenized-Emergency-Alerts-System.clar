@@ -169,3 +169,251 @@
         (ok true)
     )
 )
+(define-constant err-insufficient-balance (err u200))
+(define-constant err-not-subscribed (err u201))
+(define-constant err-already-acknowledged (err u202))
+(define-constant subscription-fee u1000)
+(define-constant base-reward u100)
+
+(define-data-var total-tokens uint u1000000)
+
+(define-map UserBalances
+    principal
+    uint
+)
+
+(define-map Subscriptions
+    principal
+    {
+        min-severity: uint,
+        max-severity: uint,
+        subscribed-areas: (list 10 (string-ascii 10)),
+        subscription-expiry: uint,
+    }
+)
+
+(define-map AlertAcknowledgments
+    {
+        alert-id: uint,
+        user: principal,
+    }
+    {
+        acknowledged-at: uint,
+        reward-claimed: bool,
+    }
+)
+
+(define-read-only (get-user-balance (user principal))
+    (default-to u0 (map-get? UserBalances user))
+)
+
+(define-read-only (get-subscription (user principal))
+    (map-get? Subscriptions user)
+)
+
+(define-read-only (calculate-reward (severity uint))
+    (* base-reward severity)
+)
+
+(define-public (subscribe-to-alerts
+        (min-sev uint)
+        (max-sev uint)
+        (areas (list 10 (string-ascii 10)))
+    )
+    (let ((user-balance (get-user-balance tx-sender)))
+        (asserts! (>= user-balance subscription-fee) err-insufficient-balance)
+        (asserts! (and (>= min-sev u1) (<= max-sev u5)) err-invalid-severity)
+        (asserts! (<= min-sev max-sev) err-invalid-severity)
+        (map-set UserBalances tx-sender (- user-balance subscription-fee))
+        (map-set Subscriptions tx-sender {
+            min-severity: min-sev,
+            max-severity: max-sev,
+            subscribed-areas: areas,
+            subscription-expiry: (+ burn-block-height u1008),
+        })
+        (ok true)
+    )
+)
+
+(define-public (acknowledge-alert (alert-id uint))
+    (let (
+            (alert (unwrap! (get-alert alert-id) err-alert-not-found))
+            (subscription (unwrap! (get-subscription tx-sender) err-not-subscribed))
+            (ack-key {
+                alert-id: alert-id,
+                user: tx-sender,
+            })
+        )
+        (asserts! (is-none (map-get? AlertAcknowledgments ack-key))
+            err-already-acknowledged
+        )
+        (asserts! (>= (get severity alert) (get min-severity subscription))
+            err-unauthorized
+        )
+        (asserts! (<= (get severity alert) (get max-severity subscription))
+            err-unauthorized
+        )
+        (let ((reward (calculate-reward (get severity alert))))
+            (map-set AlertAcknowledgments ack-key {
+                acknowledged-at: burn-block-height,
+                reward-claimed: false,
+            })
+            (map-set UserBalances tx-sender
+                (+ (get-user-balance tx-sender) reward)
+            )
+            (ok reward)
+        )
+    )
+)
+
+(define-public (mint-tokens
+        (recipient principal)
+        (amount uint)
+    )
+    (begin
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (map-set UserBalances recipient (+ (get-user-balance recipient) amount))
+        (var-set total-tokens (+ (var-get total-tokens) amount))
+        (ok true)
+    )
+)
+(define-constant err-alert-already-verified (err u300))
+(define-constant err-insufficient-verifications (err u301))
+(define-constant err-already-voted (err u302))
+(define-constant verification-threshold u2)
+(define-constant high-severity-threshold u4)
+
+(define-data-var pending-alert-counter uint u0)
+
+(define-map PendingAlerts
+    uint
+    {
+        alert-id: uint,
+        message: (string-ascii 256),
+        severity: uint,
+        area-code: (string-ascii 10),
+        timestamp: uint,
+        issuer: principal,
+        verification-count: uint,
+        is-verified: bool,
+    }
+)
+
+(define-map AlertVerifications
+    {
+        pending-id: uint,
+        verifier: principal,
+    }
+    {
+        vote: bool,
+        timestamp: uint,
+    }
+)
+
+(define-map VerificationHistory
+    uint
+    (list 10 principal)
+)
+
+(define-read-only (get-pending-alert (pending-id uint))
+    (map-get? PendingAlerts pending-id)
+)
+
+(define-read-only (get-verification-status
+        (pending-id uint)
+        (verifier principal)
+    )
+    (map-get? AlertVerifications {
+        pending-id: pending-id,
+        verifier: verifier,
+    })
+)
+
+(define-read-only (requires-verification (severity uint))
+    (>= severity high-severity-threshold)
+)
+
+(define-public (submit-alert-for-verification
+        (message (string-ascii 256))
+        (severity uint)
+        (area-code (string-ascii 10))
+    )
+    (let ((pending-id (+ (var-get pending-alert-counter) u1)))
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (and (>= severity u1) (<= severity u5)) err-invalid-severity)
+        (map-set PendingAlerts pending-id {
+            alert-id: pending-id,
+            message: message,
+            severity: severity,
+            area-code: area-code,
+            timestamp: burn-block-height,
+            issuer: tx-sender,
+            verification-count: u0,
+            is-verified: false,
+        })
+        (var-set pending-alert-counter pending-id)
+        (if (requires-verification severity)
+            (ok pending-id)
+            (finalize-alert pending-id)
+        )
+    )
+)
+
+(define-public (verify-pending-alert
+        (pending-id uint)
+        (approve bool)
+    )
+    (let (
+            (pending-alert (unwrap! (get-pending-alert pending-id) err-alert-not-found))
+            (verification-key {
+                pending-id: pending-id,
+                verifier: tx-sender,
+            })
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (not (get is-verified pending-alert))
+            err-alert-already-verified
+        )
+        (asserts! (is-none (get-verification-status pending-id tx-sender))
+            err-already-voted
+        )
+        (map-set AlertVerifications verification-key {
+            vote: approve,
+            timestamp: burn-block-height,
+        })
+        (if approve
+            (let ((new-count (+ (get verification-count pending-alert) u1)))
+                (map-set PendingAlerts pending-id
+                    (merge pending-alert { verification-count: new-count })
+                )
+                (if (>= new-count verification-threshold)
+                    (finalize-alert pending-id)
+                    (ok pending-id)
+                )
+            )
+            (ok pending-id)
+        )
+    )
+)
+
+(define-private (finalize-alert (pending-id uint))
+    (let ((pending-alert (unwrap! (get-pending-alert pending-id) err-alert-not-found)))
+        (map-set PendingAlerts pending-id
+            (merge pending-alert { is-verified: true })
+        )
+        (issue-alert (get message pending-alert) (get severity pending-alert)
+            (get area-code pending-alert)
+        )
+    )
+)
+
+(define-public (reject-pending-alert (pending-id uint))
+    (let ((pending-alert (unwrap! (get-pending-alert pending-id) err-alert-not-found)))
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (not (get is-verified pending-alert))
+            err-alert-already-verified
+        )
+        (map-delete PendingAlerts pending-id)
+        (ok true)
+    )
+)
