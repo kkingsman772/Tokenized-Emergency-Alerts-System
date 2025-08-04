@@ -417,3 +417,181 @@
         (ok true)
     )
 )
+
+(define-constant err-already-escalated (err u400))
+(define-constant err-no-escalation-needed (err u401))
+(define-constant escalation-threshold-blocks u72)
+(define-constant min-acknowledgment-rate u20)
+
+(define-data-var escalated-alert-counter uint u0)
+
+(define-map AlertPriorityQueue
+    uint
+    {
+        alert-id: uint,
+        original-severity: uint,
+        current-priority: uint,
+        escalation-count: uint,
+        last-escalation: uint,
+        response-deadline: uint,
+        acknowledgment-count: uint,
+        target-ack-count: uint,
+    }
+)
+
+(define-map AlertResponseMetrics
+    uint
+    {
+        initial-response-time: uint,
+        acknowledgment-rate: uint,
+        escalation-history: (list 5 uint),
+    }
+)
+
+(define-read-only (get-priority-queue-entry (alert-id uint))
+    (map-get? AlertPriorityQueue alert-id)
+)
+
+(define-read-only (get-response-metrics (alert-id uint))
+    (map-get? AlertResponseMetrics alert-id)
+)
+
+(define-read-only (calculate-priority-score
+        (severity uint)
+        (escalation-count uint)
+        (response-time uint)
+    )
+    (+ (* severity u10) (* escalation-count u5) (/ u1000 (+ response-time u1)))
+)
+
+(define-read-only (needs-escalation (alert-id uint))
+    (match (get-priority-queue-entry alert-id)
+        queue-entry (let (
+                (current-block burn-block-height)
+                (deadline (get response-deadline queue-entry))
+                (ack-rate (/ (* (get acknowledgment-count queue-entry) u100)
+                    (get target-ack-count queue-entry)
+                ))
+            )
+            (and
+                (> current-block deadline)
+                (< ack-rate min-acknowledgment-rate)
+                (< (get escalation-count queue-entry) u3)
+            )
+        )
+        false
+    )
+)
+
+(define-public (add-alert-to-priority-queue (alert-id uint))
+    (let (
+            (alert (unwrap! (get-alert alert-id) err-alert-not-found))
+            (target-acks (if (>= (get severity alert) u4)
+                u10
+                u5
+            ))
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (is-none (get-priority-queue-entry alert-id))
+            err-already-escalated
+        )
+        (map-set AlertPriorityQueue alert-id {
+            alert-id: alert-id,
+            original-severity: (get severity alert),
+            current-priority: (* (get severity alert) u10),
+            escalation-count: u0,
+            last-escalation: burn-block-height,
+            response-deadline: (+ burn-block-height escalation-threshold-blocks),
+            acknowledgment-count: u0,
+            target-ack-count: target-acks,
+        })
+        (map-set AlertResponseMetrics alert-id {
+            initial-response-time: u0,
+            acknowledgment-rate: u0,
+            escalation-history: (list),
+        })
+        (ok true)
+    )
+)
+
+(define-public (escalate-alert (alert-id uint))
+    (let (
+            (queue-entry (unwrap! (get-priority-queue-entry alert-id) err-alert-not-found))
+            (metrics (unwrap! (get-response-metrics alert-id) err-alert-not-found))
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (needs-escalation alert-id) err-no-escalation-needed)
+        (let (
+                (new-escalation-count (+ (get escalation-count queue-entry) u1))
+                (new-priority (+ (get current-priority queue-entry) u25))
+                (new-deadline (+ burn-block-height escalation-threshold-blocks))
+                (updated-history (unwrap!
+                    (as-max-len?
+                        (append (get escalation-history metrics)
+                            burn-block-height
+                        )
+                        u5
+                    )
+                    err-no-escalation-needed
+                ))
+            )
+            (map-set AlertPriorityQueue alert-id
+                (merge queue-entry {
+                    current-priority: new-priority,
+                    escalation-count: new-escalation-count,
+                    last-escalation: burn-block-height,
+                    response-deadline: new-deadline,
+                })
+            )
+            (map-set AlertResponseMetrics alert-id
+                (merge metrics { escalation-history: updated-history })
+            )
+            (var-set escalated-alert-counter
+                (+ (var-get escalated-alert-counter) u1)
+            )
+            (ok new-priority)
+        )
+    )
+)
+
+(define-public (update-acknowledgment-metrics (alert-id uint))
+    (let (
+            (queue-entry (unwrap! (get-priority-queue-entry alert-id) err-alert-not-found))
+            (metrics (unwrap! (get-response-metrics alert-id) err-alert-not-found))
+        )
+        (asserts! (is-some (get-user-status tx-sender)) err-unauthorized)
+        (let (
+                (new-ack-count (+ (get acknowledgment-count queue-entry) u1))
+                (new-ack-rate (/ (* new-ack-count u100) (get target-ack-count queue-entry)))
+                (response-time (- burn-block-height (get last-escalation queue-entry)))
+            )
+            (map-set AlertPriorityQueue alert-id
+                (merge queue-entry { acknowledgment-count: new-ack-count })
+            )
+            (map-set AlertResponseMetrics alert-id
+                (merge metrics {
+                    initial-response-time: (if (is-eq (get initial-response-time metrics) u0)
+                        response-time
+                        (get initial-response-time metrics)
+                    ),
+                    acknowledgment-rate: new-ack-rate,
+                })
+            )
+            (ok new-ack-rate)
+        )
+    )
+)
+
+(define-public (process-priority-queue-batch (alert-ids (list 10 uint)))
+    (begin
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (ok (map escalate-if-needed alert-ids))
+    )
+)
+
+(define-private (escalate-if-needed (alert-id uint))
+    (if (needs-escalation alert-id)
+        (escalate-alert alert-id)
+        (ok u0)
+    )
+)
