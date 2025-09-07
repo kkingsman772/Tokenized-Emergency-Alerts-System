@@ -35,6 +35,8 @@
         is-verified: bool,
         area-code: (string-ascii 10),
         last-alert-check: uint,
+        latitude: int,
+        longitude: int,
     }
 )
 
@@ -106,27 +108,51 @@
     )
 )
 
-(define-public (register-user (area-code (string-ascii 10)))
+(define-public (register-user
+        (area-code (string-ascii 10))
+        (latitude int)
+        (longitude int)
+    )
     (begin
         (asserts! (validate-area-code area-code) err-invalid-area)
         (asserts! (is-none (get-user-status tx-sender)) err-already-verified)
+        (asserts! (and (>= latitude (- 9000)) (<= latitude 9000))
+            err-invalid-area
+        )
+        (asserts! (and (>= longitude (- 18000)) (<= longitude 18000))
+            err-invalid-area
+        )
         (map-set VerifiedUsers tx-sender {
             is-verified: true,
             area-code: area-code,
             last-alert-check: burn-block-height,
+            latitude: latitude,
+            longitude: longitude,
         })
         (ok true)
     )
 )
 
-(define-public (update-user-area (new-area-code (string-ascii 10)))
+(define-public (update-user-location
+        (new-area-code (string-ascii 10))
+        (new-latitude int)
+        (new-longitude int)
+    )
     (begin
         (asserts! (validate-area-code new-area-code) err-invalid-area)
         (asserts! (is-some (get-user-status tx-sender)) err-unauthorized)
+        (asserts! (and (>= new-latitude (- 9000)) (<= new-latitude 9000))
+            err-invalid-area
+        )
+        (asserts! (and (>= new-longitude (- 18000)) (<= new-longitude 18000))
+            err-invalid-area
+        )
         (map-set VerifiedUsers tx-sender {
             is-verified: true,
             area-code: new-area-code,
             last-alert-check: burn-block-height,
+            latitude: new-latitude,
+            longitude: new-longitude,
         })
         (ok true)
     )
@@ -155,7 +181,13 @@
             issuer: tx-sender,
         })
         (var-set alert-counter alert-id)
-        (ok alert-id)
+        (if (>= severity u3)
+            (begin
+                (try! (add-alert-to-priority-queue alert-id))
+                (ok alert-id)
+            )
+            (ok alert-id)
+        )
     )
 )
 
@@ -261,7 +293,13 @@
             (map-set UserBalances tx-sender
                 (+ (get-user-balance tx-sender) reward)
             )
-            (ok reward)
+            (if (is-some (get-priority-queue-entry alert-id))
+                (begin
+                    (try! (update-acknowledgment-metrics alert-id))
+                    (ok reward)
+                )
+                (ok reward)
+            )
         )
     )
 )
@@ -469,14 +507,18 @@
         queue-entry (let (
                 (current-block burn-block-height)
                 (deadline (get response-deadline queue-entry))
-                (ack-rate (/ (* (get acknowledgment-count queue-entry) u100)
-                    (get target-ack-count queue-entry)
+                (target-count (get target-ack-count queue-entry))
+                (ack-count (get acknowledgment-count queue-entry))
+                (ack-rate (if (> target-count u0)
+                    (/ (* ack-count u100) target-count)
+                    u0
                 ))
             )
             (and
                 (> current-block deadline)
                 (< ack-rate min-acknowledgment-rate)
                 (< (get escalation-count queue-entry) u3)
+                (is-alert-active alert-id)
             )
         )
         false
@@ -562,7 +604,11 @@
         (asserts! (is-some (get-user-status tx-sender)) err-unauthorized)
         (let (
                 (new-ack-count (+ (get acknowledgment-count queue-entry) u1))
-                (new-ack-rate (/ (* new-ack-count u100) (get target-ack-count queue-entry)))
+                (target-count (get target-ack-count queue-entry))
+                (new-ack-rate (if (> target-count u0)
+                    (/ (* new-ack-count u100) target-count)
+                    u0
+                ))
                 (response-time (- burn-block-height (get last-escalation queue-entry)))
             )
             (map-set AlertPriorityQueue alert-id
@@ -582,16 +628,235 @@
     )
 )
 
-(define-public (process-priority-queue-batch (alert-ids (list 10 uint)))
+(define-public (check-and-escalate-alert (alert-id uint))
     (begin
         (asserts! (is-admin tx-sender) err-unauthorized)
-        (ok (map escalate-if-needed alert-ids))
+        (if (needs-escalation alert-id)
+            (escalate-alert alert-id)
+            (ok u0)
+        )
     )
 )
 
-(define-private (escalate-if-needed (alert-id uint))
-    (if (needs-escalation alert-id)
-        (escalate-alert alert-id)
-        (ok u0)
+(define-read-only (get-escalation-status (alert-id uint))
+    (match (get-priority-queue-entry alert-id)
+        queue-entry (some {
+            escalation-count: (get escalation-count queue-entry),
+            current-priority: (get current-priority queue-entry),
+            acknowledgment-rate: (let (
+                    (target-count (get target-ack-count queue-entry))
+                    (ack-count (get acknowledgment-count queue-entry))
+                )
+                (if (> target-count u0)
+                    (/ (* ack-count u100) target-count)
+                    u0
+                )
+            ),
+            needs-escalation: (needs-escalation alert-id),
+        })
+        none
+    )
+)
+
+(define-constant err-invalid-coordinates (err u500))
+(define-constant err-invalid-radius (err u501))
+(define-constant max-radius-km u1000)
+
+(define-data-var geo-alert-counter uint u0)
+
+(define-map GeographicAlerts
+    uint
+    {
+        alert-id: uint,
+        center-latitude: int,
+        center-longitude: int,
+        radius-km: uint,
+        target-users: uint,
+        reached-users: uint,
+    }
+)
+
+(define-map UserAlertDelivery
+    {
+        user: principal,
+        alert-id: uint,
+    }
+    {
+        delivered: bool,
+        delivery-timestamp: uint,
+        within-radius: bool,
+    }
+)
+
+(define-read-only (get-geographic-alert (alert-id uint))
+    (map-get? GeographicAlerts alert-id)
+)
+
+(define-read-only (calculate-distance-squared
+        (lat1 int)
+        (lon1 int)
+        (lat2 int)
+        (lon2 int)
+    )
+    (let (
+            (lat-diff (- lat1 lat2))
+            (lon-diff (- lon1 lon2))
+        )
+        (+ (* lat-diff lat-diff) (* lon-diff lon-diff))
+    )
+)
+
+(define-read-only (is-within-radius
+        (user-lat int)
+        (user-lon int)
+        (center-lat int)
+        (center-lon int)
+        (radius-km uint)
+    )
+    (let (
+            (distance-squared (calculate-distance-squared user-lat user-lon center-lat center-lon))
+            (radius-int (to-int radius-km))
+            (radius-squared (* radius-int radius-int))
+        )
+        (<= distance-squared radius-squared)
+    )
+)
+
+(define-read-only (get-user-delivery-status
+        (user principal)
+        (alert-id uint)
+    )
+    (map-get? UserAlertDelivery {
+        user: user,
+        alert-id: alert-id,
+    })
+)
+
+(define-public (issue-geographic-alert
+        (message (string-ascii 256))
+        (severity uint)
+        (area-code (string-ascii 10))
+        (center-latitude int)
+        (center-longitude int)
+        (radius-km uint)
+    )
+    (let (
+            (alert-id (+ (var-get alert-counter) u1))
+            (geo-id (+ (var-get geo-alert-counter) u1))
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (validate-severity severity) err-invalid-severity)
+        (asserts! (validate-area-code area-code) err-invalid-area)
+        (asserts! (and (>= center-latitude (- 9000)) (<= center-latitude 9000))
+            err-invalid-coordinates
+        )
+        (asserts!
+            (and (>= center-longitude (- 18000)) (<= center-longitude 18000))
+            err-invalid-coordinates
+        )
+        (asserts! (and (> radius-km u0) (<= radius-km max-radius-km))
+            err-invalid-radius
+        )
+        (try! (issue-alert message severity area-code))
+        (map-set GeographicAlerts alert-id {
+            alert-id: alert-id,
+            center-latitude: center-latitude,
+            center-longitude: center-longitude,
+            radius-km: radius-km,
+            target-users: u0,
+            reached-users: u0,
+        })
+        (var-set geo-alert-counter geo-id)
+        (ok alert-id)
+    )
+)
+
+(define-public (check-user-in-alert-radius
+        (user principal)
+        (alert-id uint)
+    )
+    (let (
+            (user-data (unwrap! (get-user-status user) err-unauthorized))
+            (geo-alert (unwrap! (get-geographic-alert alert-id) err-alert-not-found))
+            (delivery-key {
+                user: user,
+                alert-id: alert-id,
+            })
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (let ((within-radius (is-within-radius (get latitude user-data) (get longitude user-data)
+                (get center-latitude geo-alert)
+                (get center-longitude geo-alert) (get radius-km geo-alert)
+            )))
+            (map-set UserAlertDelivery delivery-key {
+                delivered: within-radius,
+                delivery-timestamp: burn-block-height,
+                within-radius: within-radius,
+            })
+            (if within-radius
+                (begin
+                    (map-set GeographicAlerts alert-id
+                        (merge geo-alert { reached-users: (+ (get reached-users geo-alert) u1) })
+                    )
+                    (ok within-radius)
+                )
+                (ok within-radius)
+            )
+        )
+    )
+)
+
+(define-read-only (get-alerts-in-radius
+        (user principal)
+        (radius-km uint)
+    )
+    (match (get-user-status user)
+        user-data (some {
+            latitude: (get latitude user-data),
+            longitude: (get longitude user-data),
+            active-alerts: (var-get alert-counter),
+        })
+        none
+    )
+)
+
+(define-public (broadcast-to-radius
+        (alert-id uint)
+        (users (list 50 principal))
+    )
+    (begin
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (is-some (get-geographic-alert alert-id)) err-alert-not-found)
+        (ok (map check-user-for-alert-delivery users))
+    )
+)
+
+(define-private (check-user-for-alert-delivery (user principal))
+    (match (get-geographic-alert (var-get alert-counter))
+        geo-alert (check-user-in-alert-radius user (get alert-id geo-alert))
+        (ok false)
+    )
+)
+
+(define-read-only (get-geographic-alert-stats (alert-id uint))
+    (match (get-geographic-alert alert-id)
+        geo-alert (some {
+            center-location: {
+                latitude: (get center-latitude geo-alert),
+                longitude: (get center-longitude geo-alert),
+            },
+            coverage: {
+                radius-km: (get radius-km geo-alert),
+                target-users: (get target-users geo-alert),
+                reached-users: (get reached-users geo-alert),
+            },
+            effectiveness: (if (> (get target-users geo-alert) u0)
+                (/ (* (get reached-users geo-alert) u100)
+                    (get target-users geo-alert)
+                )
+                u0
+            ),
+        })
+        none
     )
 )
