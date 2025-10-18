@@ -860,3 +860,235 @@
         none
     )
 )
+
+(define-constant err-invalid-schedule-time (err u600))
+(define-constant err-schedule-not-found (err u601))
+(define-constant err-schedule-already-executed (err u602))
+(define-constant err-schedule-too-early (err u603))
+(define-constant max-future-blocks u52560)
+
+(define-data-var scheduled-alert-counter uint u0)
+
+(define-map ScheduledAlerts
+    uint
+    {
+        schedule-id: uint,
+        message: (string-ascii 256),
+        severity: uint,
+        area-code: (string-ascii 10),
+        scheduled-block: uint,
+        created-at: uint,
+        created-by: principal,
+        is-executed: bool,
+        is-recurring: bool,
+        recurrence-interval: uint,
+        execution-count: uint,
+    }
+)
+
+(define-map ScheduleExecutionHistory
+    uint
+    (list 10 uint)
+)
+
+(define-read-only (get-scheduled-alert (schedule-id uint))
+    (map-get? ScheduledAlerts schedule-id)
+)
+
+(define-read-only (get-schedule-execution-history (schedule-id uint))
+    (default-to (list) (map-get? ScheduleExecutionHistory schedule-id))
+)
+
+(define-read-only (is-schedule-ready (schedule-id uint))
+    (match (get-scheduled-alert schedule-id)
+        schedule-data (and
+            (not (get is-executed schedule-data))
+            (>= burn-block-height (get scheduled-block schedule-data))
+        )
+        false
+    )
+)
+
+(define-read-only (get-active-schedules-count)
+    (var-get scheduled-alert-counter)
+)
+
+(define-public (schedule-alert
+        (message (string-ascii 256))
+        (severity uint)
+        (area-code (string-ascii 10))
+        (scheduled-block uint)
+        (is-recurring bool)
+        (recurrence-interval uint)
+    )
+    (let (
+            (schedule-id (+ (var-get scheduled-alert-counter) u1))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (validate-severity severity) err-invalid-severity)
+        (asserts! (validate-area-code area-code) err-invalid-area)
+        (asserts! (> scheduled-block current-block) err-invalid-schedule-time)
+        (asserts! (<= (- scheduled-block current-block) max-future-blocks)
+            err-invalid-schedule-time
+        )
+        (asserts! (or (not is-recurring) (> recurrence-interval u0))
+            err-invalid-schedule-time
+        )
+        (map-set ScheduledAlerts schedule-id {
+            schedule-id: schedule-id,
+            message: message,
+            severity: severity,
+            area-code: area-code,
+            scheduled-block: scheduled-block,
+            created-at: current-block,
+            created-by: tx-sender,
+            is-executed: false,
+            is-recurring: is-recurring,
+            recurrence-interval: recurrence-interval,
+            execution-count: u0,
+        })
+        (map-set ScheduleExecutionHistory schedule-id (list))
+        (var-set scheduled-alert-counter schedule-id)
+        (ok schedule-id)
+    )
+)
+
+(define-public (execute-scheduled-alert (schedule-id uint))
+    (let ((schedule-data (unwrap! (get-scheduled-alert schedule-id) err-schedule-not-found)))
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (not (get is-executed schedule-data))
+            err-schedule-already-executed
+        )
+        (asserts! (>= burn-block-height (get scheduled-block schedule-data))
+            err-schedule-too-early
+        )
+        (let (
+                (alert-result (try! (issue-alert (get message schedule-data)
+                    (get severity schedule-data)
+                    (get area-code schedule-data)
+                )))
+                (new-execution-count (+ (get execution-count schedule-data) u1))
+                (execution-history (get-schedule-execution-history schedule-id))
+                (updated-history (unwrap!
+                    (as-max-len? (append execution-history burn-block-height) u10)
+                    err-schedule-not-found
+                ))
+            )
+            (if (get is-recurring schedule-data)
+                (let ((next-scheduled-block (+ burn-block-height (get recurrence-interval schedule-data))))
+                    (map-set ScheduledAlerts schedule-id
+                        (merge schedule-data {
+                            scheduled-block: next-scheduled-block,
+                            execution-count: new-execution-count,
+                        })
+                    )
+                    (map-set ScheduleExecutionHistory schedule-id updated-history)
+                    (ok alert-result)
+                )
+                (begin
+                    (map-set ScheduledAlerts schedule-id
+                        (merge schedule-data {
+                            is-executed: true,
+                            execution-count: new-execution-count,
+                        })
+                    )
+                    (map-set ScheduleExecutionHistory schedule-id updated-history)
+                    (ok alert-result)
+                )
+            )
+        )
+    )
+)
+
+(define-public (cancel-scheduled-alert (schedule-id uint))
+    (let ((schedule-data (unwrap! (get-scheduled-alert schedule-id) err-schedule-not-found)))
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (not (get is-executed schedule-data))
+            err-schedule-already-executed
+        )
+        (map-set ScheduledAlerts schedule-id
+            (merge schedule-data { is-executed: true })
+        )
+        (ok true)
+    )
+)
+
+(define-public (update-schedule-time
+        (schedule-id uint)
+        (new-scheduled-block uint)
+    )
+    (let (
+            (schedule-data (unwrap! (get-scheduled-alert schedule-id) err-schedule-not-found))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (asserts! (not (get is-executed schedule-data))
+            err-schedule-already-executed
+        )
+        (asserts! (> new-scheduled-block current-block) err-invalid-schedule-time)
+        (asserts! (<= (- new-scheduled-block current-block) max-future-blocks)
+            err-invalid-schedule-time
+        )
+        (map-set ScheduledAlerts schedule-id
+            (merge schedule-data { scheduled-block: new-scheduled-block })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-schedule-details (schedule-id uint))
+    (match (get-scheduled-alert schedule-id)
+        schedule-data (some {
+            schedule-info: {
+                schedule-id: (get schedule-id schedule-data),
+                message: (get message schedule-data),
+                severity: (get severity schedule-data),
+                scheduled-block: (get scheduled-block schedule-data),
+            },
+            status: {
+                is-executed: (get is-executed schedule-data),
+                is-ready: (is-schedule-ready schedule-id),
+                execution-count: (get execution-count schedule-data),
+            },
+            recurrence: {
+                is-recurring: (get is-recurring schedule-data),
+                interval: (get recurrence-interval schedule-data),
+            },
+            metadata: {
+                created-at: (get created-at schedule-data),
+                created-by: (get created-by schedule-data),
+            },
+        })
+        none
+    )
+)
+
+(define-read-only (calculate-blocks-until-execution (schedule-id uint))
+    (match (get-scheduled-alert schedule-id)
+        schedule-data (let (
+                (scheduled-block (get scheduled-block schedule-data))
+                (current-block burn-block-height)
+            )
+            (if (>= current-block scheduled-block)
+                u0
+                (- scheduled-block current-block)
+            )
+        )
+        u0
+    )
+)
+
+(define-public (batch-execute-ready-schedules (schedule-ids (list 10 uint)))
+    (begin
+        (asserts! (is-admin tx-sender) err-unauthorized)
+        (ok (map execute-if-ready schedule-ids))
+    )
+)
+
+(define-private (execute-if-ready (schedule-id uint))
+    (if (is-schedule-ready schedule-id)
+        (execute-scheduled-alert schedule-id)
+        (ok u0)
+    )
+)
