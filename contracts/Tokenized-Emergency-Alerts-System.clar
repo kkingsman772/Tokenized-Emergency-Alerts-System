@@ -206,6 +206,7 @@
 (define-constant err-already-acknowledged (err u202))
 (define-constant subscription-fee u1000)
 (define-constant base-reward u100)
+(define-constant max-inbox-size u50)
 
 (define-data-var total-tokens uint u1000000)
 
@@ -233,6 +234,37 @@
         acknowledged-at: uint,
         reward-claimed: bool,
     }
+)
+
+(define-map UserAlertInbox
+    principal
+    (list 50 uint)
+)
+
+(define-read-only (get-user-alert-inbox (user principal))
+    (match (map-get? UserAlertInbox user)
+        inbox
+        inbox (list)
+    )
+)
+
+(define-private (record-user-alert
+        (user principal)
+        (alert-id uint)
+    )
+    (match (map-get? UserAlertInbox user)
+        existing-inbox (match (as-max-len? (append existing-inbox alert-id) u50)
+            updated-inbox (begin
+                (map-set UserAlertInbox user updated-inbox)
+                true
+            )
+            true
+        )
+        (begin
+            (map-set UserAlertInbox user (list alert-id))
+            true
+        )
+    )
 )
 
 (define-read-only (get-user-balance (user principal))
@@ -296,9 +328,13 @@
             (if (is-some (get-priority-queue-entry alert-id))
                 (begin
                     (try! (update-acknowledgment-metrics alert-id))
+                    (record-user-alert tx-sender alert-id)
                     (ok reward)
                 )
-                (ok reward)
+                (begin
+                    (record-user-alert tx-sender alert-id)
+                    (ok reward)
+                )
             )
         )
     )
@@ -795,6 +831,7 @@
             })
             (if within-radius
                 (begin
+                    (record-user-alert user alert-id)
                     (map-set GeographicAlerts alert-id
                         (merge geo-alert { reached-users: (+ (get reached-users geo-alert) u1) })
                     )
